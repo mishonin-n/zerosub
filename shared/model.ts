@@ -365,6 +365,35 @@ export const BedrockSummarySchema = z.object({
 });
 export type BedrockSummary = z.infer<typeof BedrockSummarySchema>;
 
+/** Fork (PLG-81): an Anthropic API key's estimated spend and credit, as the card shows it. */
+export const ApiSpendSchema = z.object({
+  monthUsd: z.number().nullable(),
+  monthComplete: z.boolean().default(true),
+  uncounted: z.number().default(0),
+  countedAt: z.string().nullable().default(null),
+  credit: z
+    .object({
+      usd: z.number(),
+      since: z.string(),
+      spentUsd: z.number().nullable(),
+      remainingUsd: z.number().nullable(),
+      ceilingUsd: z.number().nullable().default(null),
+      /** Where `usd` comes from: the Console's Billing page, written by hand, or renewed at the last credit's expiry. */
+      source: z.enum(["console", "written", "renewed"]).default("written"),
+      grantUsd: z.number().nullable().default(null),
+      grantedAt: z.string().nullable().default(null),
+      /** When the next credit comes, and when this one expires. */
+      nextGrantAt: z.string().nullable().default(null),
+      expiresAt: z.string().nullable().default(null),
+      /** When the Console was last read, and why the last read failed. */
+      readAt: z.string().nullable().default(null),
+      consoleError: z.string().nullable().default(null),
+    })
+    .nullable()
+    .default(null),
+});
+export type ApiSpend = z.infer<typeof ApiSpendSchema>;
+
 /** The address an account's requests come from, as the provider's edge sees it. */
 export const EgressSchema = z.object({
   /** From the last check that worked. */
@@ -475,6 +504,11 @@ export const AccountViewSchema = z.object({
   azure: AzureSummarySchema.nullable().default(null),
   /** Set for an AWS Bedrock account (a Claude account on AWS); null for any other. */
   bedrock: BedrockSummarySchema.nullable().default(null),
+  /**
+   * Fork (PLG-81): a Claude account on an Anthropic API key — its estimated spend this month and what is
+   * left of the credit written for it (server/api-credits.ts); null for any other.
+   */
+  apiSpend: ApiSpendSchema.nullable().optional(),
   /** What the provider said when it last refused an Azure or Bedrock account, while it's signed out for it. */
   apiError: z.string().nullable().default(null),
   /**

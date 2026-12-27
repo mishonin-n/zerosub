@@ -107,7 +107,8 @@ import { maskProxy, normalizeProxy } from "./proxy";
 import { Reopener, hostCanReload } from "./reopen";
 import { SwitchGuard } from "./switch-guard";
 import { loadReadings, mergeUsage, pastReset, saveReadings, showLimit } from "./usage";
-import { accountSpend, ceilingReached, readCredits, spendFile, writeSpendFile } from "./api-credits";
+import { accountSpend, ceilingReached, creditOf, readCredits, spendFile, writeSpendFile } from "./api-credits";
+import { readConsoleCredit, readConsoleStates, writeConsoleStates } from "./console-credits";
 import { canStandIn, chooseAccount, fiveHourWindow, headroomScore, isLastResort, isLimited, isPaidStandIn, keyOnAnthropicApi, isLimitedFor, isUsable, keepsPastLimit, mostAvailable, paceScore, paceView, PENDING_MS, quotaCeilingHit, scopeCoversModel, weeklyRoomScore, weeklyWindow, withBankedReset, type Pacing, type RouteDecision, type RouteInput } from "./routing";
 import {
   ALL_SOURCES,
@@ -142,6 +143,9 @@ const RENEW_LOGIN_MS = 30 * 60_000;
 /** An account counts as in use for this long after one of its agents starts or ends a turn. */
 const ACTIVE_WINDOW_MS = 15 * 60_000;
 const UPKEEP_MS = 30_000;
+/** Fork (PLG-81): how often an API key's credit is read from the Claude Console, and again after a failed read. */
+const CONSOLE_READ_MS = 60 * 60_000;
+const CONSOLE_RETRY_MS = 15 * 60_000;
 const IDENTITY_MS = 30 * 60_000;
 /**
  * How long to wait before reading a sign-in again when a signed-in account reads as signed out. Every
@@ -712,6 +716,9 @@ export class Service {
   /** Failed cleanup attempts this run, by home. */
   private readonly cleanupFailures = new Map<string, number>();
   private timer: ReturnType<typeof setInterval> | null = null;
+  /** Fork (PLG-81): when each API key's credit was last read from the Console, and whether a read runs. */
+  private consoleAttemptAt = new Map<string, number>();
+  private consoleReading = false;
   private stopped = false;
   /** Startup's steps have all worked; until they have, each upkeep tries them again. See `startUp`. */
   private started = false;
@@ -829,6 +836,7 @@ export class Service {
     if (this.stopped) return;
     if (!this.started) await this.startUp().catch((error: unknown) => log("startup still didn't finish; trying again in 30 s", error));
     const now = Date.now();
+    void this.readConsoleCredits(now).catch((error: unknown) => log("could not read API credits from the Console", error));
     for (const family of FAMILIES) {
       const availability = this.availability.get(family);
       if (availability && !availability.ok && now - availability.at > AVAILABILITY_MS) {
@@ -4838,6 +4846,9 @@ export class Service {
     const azures = new Map<string, AzureSummary>();
     const bedrocks = new Map<string, BedrockSummary>();
     const apiMonths: ApiUsageFile = await this.apiUsage.read().catch(() => ({ accounts: {}, threads: {} }));
+    // Fork (PLG-81): the credits written for the Anthropic API keys, for their cards.
+    const apiCredits = await readCredits().catch(() => new Map());
+    const apiConsoles = await readConsoleStates().catch(() => new Map());
     const external = new Set<string>();
     const sessions = new Map<string, boolean>();
     await Promise.all(
@@ -4945,6 +4956,7 @@ export class Service {
           : null,
         azure: azures.get(account.id) ?? null,
         bedrock: bedrocks.get(account.id) ?? null,
+        apiSpend: account.family === "claude" && account.auth === "api" && keyOnAnthropicApi(account) ? accountSpend(account, apiMonths, apiCredits, now, apiConsoles) : null,
         apiError: !account.signedIn && isLastResort(account) ? (account.apiError ?? null) : null,
       };
     });
@@ -6011,16 +6023,61 @@ export class Service {
    * `accountId` aside as at a budget limit once it has spent the ceiling written for its credit (see
    * api-credits.ts). Only for such accounts; Bedrock's spend stays on its card.
    */
+  /**
+   * Fork (PLG-81): reads, through the browser named in api-credits.json, what the Console shows of each
+   * Anthropic API key's credit (console-credits.ts) — hourly, or 15 minutes after a read that failed —
+   * then rewrites api-spend.json. One read at a time: each opens and closes a background tab.
+   */
+  private async readConsoleCredits(now: number): Promise<void> {
+    if (this.consoleReading || this.stopped) return;
+    const credits = await readCredits();
+    const state = await this.store.read();
+    const due = state.accounts.flatMap((account) => {
+      if (account.family !== "claude" || account.auth !== "api" || !keyOnAnthropicApi(account)) return [];
+      const source = creditOf(credits, account)?.console;
+      return source ? [{ account, source }] : [];
+    });
+    if (due.length === 0) return;
+    this.consoleReading = true;
+    try {
+      const states = await readConsoleStates();
+      let changed = false;
+      for (const { account, source } of due) {
+        const last = states.get(account.id);
+        const wait = last?.error ? CONSOLE_RETRY_MS : CONSOLE_READ_MS;
+        const attempted = Math.max(this.consoleAttemptAt.get(account.id) ?? 0, last ? Date.parse(last.attemptedAt) || 0 : 0);
+        if (now - attempted < wait) continue;
+        this.consoleAttemptAt.set(account.id, now);
+        const attemptedAt = new Date().toISOString();
+        try {
+          const reading = await readConsoleCredit(source);
+          states.set(account.id, { reading, error: null, attemptedAt });
+          console.log(`[ZeroSub] ${account.label}: the Console shows $${reading.remainingUsd} of ${reading.name}, expiring ${reading.expiresAt}`);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          states.set(account.id, { reading: last?.reading ?? null, error: reason, attemptedAt });
+          log(`could not read ${account.label}'s API credit from the Console`, reason);
+        }
+        changed = true;
+      }
+      if (!changed) return;
+      await writeConsoleStates(states);
+      for (const { account } of due) await this.noteApiSpend(account.id);
+    } finally {
+      this.consoleReading = false;
+    }
+  }
+
   private async noteApiSpend(accountId: string): Promise<void> {
     const state = await this.store.read();
     const keys = state.accounts.filter((account) => account.family === "claude" && account.auth === "api" && keyOnAnthropicApi(account));
     if (keys.length === 0) return;
     const now = Date.now();
-    const [usage, credits] = await Promise.all([this.apiUsage.read(), readCredits()]);
-    await writeSpendFile(spendFile(keys, usage, credits, now)).catch((error: unknown) => log("could not write api-spend.json", error));
+    const [usage, credits, consoles] = await Promise.all([this.apiUsage.read(), readCredits(), readConsoleStates()]);
+    await writeSpendFile(spendFile(keys, usage, credits, now, consoles)).catch((error: unknown) => log("could not write api-spend.json", error));
     const account = keys.find((key) => key.id === accountId);
     if (!account || isLimited(account, now)) return;
-    const { credit } = accountSpend(account, usage, credits, now);
+    const { credit } = accountSpend(account, usage, credits, now, consoles);
     if (!ceilingReached(credit)) return;
     console.log(`[ZeroSub] ${account.label} has spent its ceiling of $${credit?.ceilingUsd} since ${credit?.since} (estimate), so it's set aside`);
     await this.markLimited(accountId, new Date(now + BUDGET_LIMIT_MS).toISOString(), "budget", "turn");

@@ -22,6 +22,7 @@ import { AddAccountModal } from "./add-account";
 import { ApiAccountModal } from "./api-account";
 import { AzureAccountModal, AzureUsage, azureCardDetails } from "./azure-account";
 import { BedrockAccountModal, BedrockUsage, bedrockCardDetails } from "./bedrock-account";
+import { apiSpendLines } from "../shared/api-spend-lines";
 import { CodexFastModal } from "./codex-fast";
 import { ComposerPillRows } from "./composer-settings";
 import { ForkDestinationRows, OpenCodeForkRows } from "./fork-settings";
@@ -773,6 +774,12 @@ function AccountCard({
         ) : bedrock ? (
           <BedrockUsage theme={theme} account={account} paidFallback={paidFallback} />
         ) : api ? (
+          <View style={{ gap: 4 }}>
+          {apiSpendLines(account).map((line) => (
+            <Text key={line} style={text.small}>
+              {line}
+            </Text>
+          ))}
           <Text style={text.small}>
             {[
               "Billed per use · used only as the default or when picked for an agent",
@@ -783,6 +790,7 @@ function AccountCard({
               .filter(Boolean)
               .join(" · ")}
           </Text>
+          </View>
         ) : windows.length > 0 ? (
           windows.map((limit) => (
             <UsageBar
