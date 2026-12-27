@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { anthropicPrice } from "../shared/anthropic-prices";
 import type { AgentTimelineItem } from "./adapter";
-import { accountSpend, ceilingReached, creditOf, parseCredits, spendFile, writeSpendFile } from "./api-credits";
-import { ApiUsageStore, tokensSince, usageHour } from "./api-usage";
+import { accountSpend, ceilingReached, CONFIRMED_MS, creditLimitAction, creditOf, parseCredits, spendFile, writeSpendFile, type CreditView } from "./api-credits";
+import { ApiUsageStore, hourTokens, tokensSince, usageHour } from "./api-usage";
 import { detectClaudeLimit } from "./limits";
 
 // Fork tests (PLG-81): spend and credit of Claude accounts on an Anthropic API key.
@@ -161,7 +161,7 @@ describe("card lines", () => {
     expect(apiSpend.credit).toMatchObject({ source: "written", nextGrantAt: "2027-01-01T00:00:00Z", expiresAt: "2027-01-25T14:19:00Z" });
     expect(apiSpendLines({ apiSpend })).toEqual([
       "Credit left ≈$101.87 ($121.87 at 2026-12-27 08:15 UTC, ≈$20.00 spent since)",
-      "next credit 2027-01-01 · this one expires 2027-01-25",
+      "next credit expected 2027-01-01 · this one expires 2027-01-25",
       "This month ≈$20.00 at Anthropic's list prices",
     ]);
     expect(apiSpendLines({ apiSpend: null })).toEqual([]);
@@ -195,36 +195,77 @@ describe("credit from the Console", () => {
     const now = Date.parse("2026-12-27T09:30:00Z");
     const apiSpend = accountSpend({ id: "k", label: "k" }, await usage.read(), credits, now, new Map([["k", { reading, error: null, attemptedAt: reading.readAt }]]));
     expect(apiSpend.credit).toMatchObject({
-      source: "console", usd: 111.35, spentUsd: 10, remainingUsd: 101.35, grantUsd: 200,
+      source: "console", state: "available", usd: 111.35, spentUsd: 10, remainingUsd: 101.35, grantUsd: 200,
       nextGrantAt: reading.expiresAt, expiresAt: reading.expiresAt, readAt: reading.readAt, consoleError: null,
     });
     expect(apiSpendLines({ apiSpend })).toEqual([
       "Credit left ≈$101.35 (Console showed $111.35 at 2026-12-27 08:40 UTC, ≈$10.00 spent since)",
-      "$200.00 came 2026-12-25 · next credit 2027-01-25 (this one expires then)",
+      "$200.00 came 2026-12-25 · next credit expected 2027-01-25 (this one expires then)",
       "This month ≈$30.00 at Anthropic's list prices",
     ]);
   });
 
-  it("starts a new credit of the same amount when this one expires, a month on each time", async () => {
+  it("doesn't take a new credit for granted when this one expires: unknown, expected since the expiry, until the Console shows it", async () => {
+    const { apiSpendLines } = await import("../shared/api-spend-lines");
     const { usage } = await store();
     await usage.countMessages("k", "s1", [{ id: "m1", model: "claude-opus-5-5", count: million(0, 0, 0, 1) }], Date.parse("2027-01-26T00:00:00Z"));
-    const states = new Map([["k", { reading, error: "not signed in to the Claude Console in that Chrome", attemptedAt: "2027-01-26T01:00:00Z" }]]);
+    // The last reading predates the expiry, and the Console can't be read since.
+    const states = new Map([["k", { reading: { ...reading, remainingUsd: 0 }, error: "not signed in to the Claude Console in that Chrome", attemptedAt: "2027-01-26T01:00:00Z" }]]);
     const spend = accountSpend({ id: "k", label: "k" }, await usage.read(), credits, Date.parse("2027-01-26T02:00:00Z"), states);
     expect(spend.credit).toMatchObject({
-      source: "renewed", usd: 200, since: "2027-01-25T14:19:13.000Z", spentUsd: 20, remainingUsd: 180,
-      nextGrantAt: "2027-02-25T14:19:13.000Z", consoleError: "not signed in to the Claude Console in that Chrome",
+      source: "expected", state: "unknown", remainingUsd: null, spentUsd: null, since: reading.expiresAt, nextGrantAt: reading.expiresAt,
+      readAt: reading.readAt, consoleError: "not signed in to the Claude Console in that Chrome",
     });
-    const later = accountSpend({ id: "k", label: "k" }, await usage.read(), credits, Date.parse("2027-03-01T00:00:00Z"), states);
-    expect(later.credit).toMatchObject({ since: "2027-02-25T14:19:13.000Z", nextGrantAt: "2027-03-25T14:19:13.000Z", spentUsd: 0 });
+    expect(apiSpendLines({ apiSpend: spend })).toEqual([
+      "Credit expired 2027-01-25 14:19 UTC; the next one isn't confirmed yet (nothing counted as left)",
+      "Console: not signed in to the Claude Console in that Chrome",
+      "This month ≈$20.00 at Anthropic's list prices",
+    ]);
   });
 
-  it("renews a written credit too, once its expiry passes and its amount is known", async () => {
+  it("takes the new credit once the Console shows it after the expiry", async () => {
+    const { usage } = await store();
+    const renewed = {
+      readAt: "2027-01-25T15:00:00.000Z", remainingUsd: 200, balanceUsd: 200, grantUsd: 200,
+      grantedAt: "2027-01-25T14:30:00.000Z", expiresAt: "2027-02-25T14:19:13.000Z", name: "API credit (Ultra)",
+    };
+    const spend = accountSpend({ id: "k", label: "k" }, await usage.read(), credits, Date.parse("2027-01-25T16:00:00Z"), new Map([["k", { reading: renewed, error: null, attemptedAt: renewed.readAt }]]));
+    expect(spend.credit).toMatchObject({ source: "console", state: "available", remainingUsd: 200, nextGrantAt: renewed.expiresAt });
+  });
+
+  it("reads as empty when the Console, read after the expiry, shows no new credit", async () => {
+    const { usage } = await store();
+    const none = { ...reading, readAt: "2027-01-25T15:00:00.000Z", remainingUsd: 0, balanceUsd: 0 };
+    const spend = accountSpend({ id: "k", label: "k" }, await usage.read(), credits, Date.parse("2027-01-25T15:30:00Z"), new Map([["k", { reading: none, error: null, attemptedAt: none.readAt }]]));
+    expect(spend.credit).toMatchObject({ source: "console", state: "empty", remainingUsd: 0 });
+  });
+
+  it("doesn't renew a written credit on its own either", async () => {
     const { usage } = await store();
     const written = parseCredits({ accounts: { t: { usd: 40, since: "2026-12-27T00:00:00Z", grantUsd: 100, expiresAt: "2027-01-04T14:31:00Z" } } });
     const before = accountSpend({ id: "t", label: "t" }, await usage.read(), written, Date.parse("2027-01-01T00:00:00Z"));
-    expect(before.credit).toMatchObject({ source: "written", usd: 40, nextGrantAt: "2027-01-04T14:31:00Z" });
+    expect(before.credit).toMatchObject({ source: "written", state: "available", usd: 40, nextGrantAt: "2027-01-04T14:31:00Z" });
     const after = accountSpend({ id: "t", label: "t" }, await usage.read(), written, Date.parse("2027-01-05T00:00:00Z"));
-    expect(after.credit).toMatchObject({ source: "renewed", usd: 100, nextGrantAt: "2027-02-04T14:31:00.000Z" });
+    expect(after.credit).toMatchObject({ source: "expected", state: "unknown", remainingUsd: null, nextGrantAt: "2027-01-04T14:31:00Z" });
+  });
+
+  it("doesn't take a turn the balance already covers twice: spend before and after a reading in the same hour", async () => {
+    const { usage } = await store();
+    // $4 at 08:10, the Console reads $100 at 08:46 (it covers those $4), nothing since: $100 left.
+    await usage.countMessages("k", "s1", [{ id: "m1", model: "claude-opus-5-5", count: million(1) }], Date.parse("2026-12-27T08:10:00Z"));
+    const readAt = "2026-12-27T08:46:00.000Z";
+    const atRead = { ...reading, readAt, remainingUsd: 100, hourTokens: hourTokens(await usage.read(), "k", Date.parse(readAt)) };
+    const states = new Map([["k", { reading: atRead, error: null, attemptedAt: readAt }]]);
+    const now = accountSpend({ id: "k", label: "k" }, await usage.read(), credits, Date.parse("2026-12-27T08:50:00Z"), states);
+    expect(now.credit).toMatchObject({ usd: 100, spentUsd: 0, remainingUsd: 100 });
+    // $8 more at 08:55, the same hour: only those come off; and $4 at 09:05, the next hour.
+    await usage.countMessages("k", "s1", [{ id: "m2", model: "claude-opus-5-5", count: million(2) }], Date.parse("2026-12-27T08:55:00Z"));
+    await usage.countMessages("k", "s1", [{ id: "m3", model: "claude-opus-5-5", count: million(1) }], Date.parse("2026-12-27T09:05:00Z"));
+    const later = accountSpend({ id: "k", label: "k" }, await usage.read(), credits, Date.parse("2026-12-27T09:10:00Z"), states);
+    expect(later.credit).toMatchObject({ spentUsd: 12, remainingUsd: 88 });
+    // A reading saved before the fork kept the hour's tokens: up to an hour more, as before.
+    const old = new Map([["k", { reading: { ...atRead, hourTokens: undefined }, error: null, attemptedAt: readAt }]]);
+    expect(accountSpend({ id: "k", label: "k" }, await usage.read(), credits, Date.parse("2026-12-27T09:10:00Z"), old).credit).toMatchObject({ spentUsd: 16 });
   });
 
   it("has no credit until the Console is read", async () => {
@@ -238,5 +279,89 @@ describe("credit from the Console", () => {
     const capped = parseCredits({ accounts: { k: { ...source, ceilingUsd: 80 } } });
     const spend = accountSpend({ id: "k", label: "k" }, await usage.read(), capped, Date.parse("2026-12-27T09:30:00Z"), new Map([["k", { reading, error: null, attemptedAt: reading.readAt }]]));
     expect(ceilingReached(spend.credit)).toBe(true);
+  });
+});
+
+describe("a key with no credit left", () => {
+  const timing = { readMs: 70 * 60_000, retryMs: 15 * 60_000, ceilingMs: 3 * H };
+  const source = (org: string) => ({ console: { cdp: "http://127.0.0.1:9224", org } });
+  const credits = parseCredits({
+    accounts: { n: source("00000000-0000-4000-8000-00000000000a"), t: source("00000000-0000-4000-8000-00000000000b") },
+  });
+  const readAt = "2026-12-27T08:58:00.000Z";
+  const at = Date.parse(readAt);
+  // mishonin.t's organization on 2026-12-27: no credit linked; mishonin.n: $109 of its $200.
+  const empty = { readAt, remainingUsd: 0, balanceUsd: 0, grantUsd: null, grantedAt: null, expiresAt: null, name: null };
+  const some = { readAt, remainingUsd: 109.04, balanceUsd: 109.04, grantUsd: 200, grantedAt: "2026-12-25T15:43:10.094Z", expiresAt: "2027-01-25T14:19:13.000Z", name: "API credit (Ultra)" };
+  const consoles = new Map([
+    ["t", { reading: empty, error: null, attemptedAt: readAt }],
+    ["n", { reading: some, error: null, attemptedAt: readAt }],
+  ]);
+
+  it("reads as empty when the Console confirms nothing is left, and sets that key aside — not the one with credit", async () => {
+    const { usage } = await store();
+    const t = accountSpend({ id: "t", label: "mishonin.t api" }, await usage.read(), credits, at + 60_000, consoles).credit!;
+    const n = accountSpend({ id: "n", label: "mishonin.n api" }, await usage.read(), credits, at + 60_000, consoles).credit!;
+    expect(t).toMatchObject({ source: "console", state: "empty", remainingUsd: 0, grantUsd: null, nextGrantAt: null, readAt, consoleError: null });
+    expect(n).toMatchObject({ state: "available", remainingUsd: 109.04 });
+    expect(creditLimitAction(t, {}, at + 60_000, timing)).toEqual({
+      kind: "set-aside", until: new Date(at + 70 * 60_000).toISOString(), source: "reading", why: `the Console showed no credit left at ${readAt}`,
+    });
+    expect(creditLimitAction(n, {}, at + 60_000, timing)).toBeNull();
+  });
+
+  it("holds it aside while each reading shows nothing, never past what a reading confirms", async () => {
+    const { usage } = await store();
+    const t = accountSpend({ id: "t", label: "t" }, await usage.read(), credits, at + 65 * 60_000, consoles).credit!;
+    // Already aside to past the next reading: nothing to do.
+    expect(creditLimitAction(t, { limitedUntil: new Date(at + 70 * 60_000).toISOString(), limitKind: "budget" }, at + 30 * 60_000, timing)).toBeNull();
+    // Late for the hourly reading (Chrome slow): 15 more minutes at a time…
+    expect(creditLimitAction(t, {}, at + 65 * 60_000, timing)).toMatchObject({ until: new Date(at + 80 * 60_000).toISOString() });
+    // …but a reading older than CONFIRMED_MS confirms nothing: unknown, the API is the judge again.
+    const stale = accountSpend({ id: "t", label: "t" }, await usage.read(), credits, at + CONFIRMED_MS + 60_000, consoles).credit!;
+    expect(stale.state).toBe("unknown");
+    expect(creditLimitAction(stale, {}, at + CONFIRMED_MS + 60_000, timing)).toBeNull();
+  });
+
+  it("sets it aside only until the next credit when that comes sooner", async () => {
+    const { usage } = await store();
+    const ending = { ...empty, grantUsd: 100, grantedAt: "2026-12-04T09:00:00.000Z", expiresAt: "2026-12-27T09:30:00.000Z" };
+    const t = accountSpend({ id: "t", label: "t" }, await usage.read(), credits, at + 60_000, new Map([["t", { reading: ending, error: null, attemptedAt: readAt }]])).credit!;
+    expect(t.state).toBe("empty");
+    expect(creditLimitAction(t, {}, at + 60_000, timing)).toMatchObject({ until: "2026-12-27T09:30:00.000Z" });
+  });
+
+  it("doesn't take a spent estimate for an empty credit: the key stays in use until the API or the Console says so", async () => {
+    const { usage } = await store();
+    await usage.countMessages("n", "s1", [{ id: "m1", model: "claude-opus-5-5", count: million(0, 0, 0, 10) }], at + 30 * 60_000);
+    const n = accountSpend({ id: "n", label: "n" }, await usage.read(), credits, at + 40 * 60_000, consoles).credit!;
+    expect(n).toMatchObject({ state: "available", spentUsd: 200, remainingUsd: 0 });
+    expect(creditLimitAction(n, {}, at + 40 * 60_000, timing)).toBeNull();
+  });
+
+  it("tells a failed read from an empty one: no reading yet is no credit view, an old reading with an error stays what it was", async () => {
+    const { usage } = await store();
+    expect(accountSpend({ id: "t", label: "t" }, await usage.read(), credits, at, new Map([["t", { reading: null, error: "Chrome's DevTools at http://127.0.0.1:9224 didn't answer", attemptedAt: readAt }]])).credit).toBeNull();
+    const failed = new Map([["n", { reading: some, error: "not signed in to the Claude Console in that Chrome", attemptedAt: "2026-12-27T10:00:00.000Z" }]]);
+    expect(accountSpend({ id: "n", label: "n" }, await usage.read(), credits, at + H, failed).credit).toMatchObject({
+      state: "available", readAt, consoleError: "not signed in to the Claude Console in that Chrome",
+    });
+  });
+
+  it("lifts the credit limit once the Console shows a balance read after it, unless the ceiling holds it", () => {
+    const view = (over: Partial<CreditView>): CreditView => ({
+      usd: 100, since: "2026-12-27T10:00:00.000Z", source: "console", state: "available", spentUsd: 0, remainingUsd: 100, ceilingUsd: null,
+      complete: true, grantUsd: 100, grantedAt: "2026-12-27T09:50:00.000Z", nextGrantAt: null, expiresAt: null,
+      readAt: "2026-12-27T10:00:00.000Z", consoleError: null, note: null, ...over,
+    });
+    const aside = { limitedUntil: "2026-12-27T12:00:00.000Z", limitKind: "budget", limitedAt: "2026-12-27T09:00:00.000Z" };
+    const now = Date.parse("2026-12-27T10:01:00Z");
+    expect(creditLimitAction(view({}), aside, now, timing)).toMatchObject({ kind: "lift" });
+    // A reading from before the mark, a window limit, an estimate: no.
+    expect(creditLimitAction(view({ readAt: "2026-12-27T08:00:00.000Z" }), aside, now, timing)).toBeNull();
+    expect(creditLimitAction(view({}), { ...aside, limitKind: "window" }, now, timing)).toBeNull();
+    expect(creditLimitAction(view({ source: "written" }), aside, now, timing)).toBeNull();
+    // The ceiling's own mark stands.
+    expect(creditLimitAction(view({ ceilingUsd: 50, grantUsd: 200 }), aside, now, timing)).toBeNull();
   });
 });

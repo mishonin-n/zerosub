@@ -50,25 +50,31 @@ function addHour(file: ApiUsageFile, accountId: string, model: string, delta: To
 }
 
 /**
- * An account's tokens by model counted from the hour `since` falls in (so up to an hour more than
- * since `since` itself), as an `ApiMonth` for `estimateApiCost`.
+ * An account's tokens by model counted from the hour `since` falls in, as an `ApiMonth` for
+ * `estimateApiCost`. Counts are kept by hour, so without `base` that is up to an hour more than since
+ * `since` itself. `base`: the tokens that hour already had at `since` (taken when a balance was read),
+ * left out so a turn the balance already covers isn't taken from it again.
  */
-export function tokensSince(file: ApiUsageFile, accountId: string, since: number): ApiMonth {
+export function tokensSince(file: ApiUsageFile, accountId: string, since: number, base?: Record<string, TokenCount>): ApiMonth {
   const from = usageHour(since);
   const total: ApiMonth = { month: usageHour(since), models: {}, uncounted: 0, updatedAt: null };
   for (const [hour, models] of Object.entries(file.hours?.[accountId] ?? {})) {
     if (hour < from) continue;
     for (const [model, count] of Object.entries(models)) {
+      const less = hour === from ? base?.[model] : undefined;
       const entry = total.models[model] ?? EMPTY_COUNT;
-      total.models[model] = {
-        input: entry.input + count.input,
-        cachedInput: entry.cachedInput + count.cachedInput,
-        cacheWrite: entry.cacheWrite + count.cacheWrite,
-        output: entry.output + count.output,
-      };
+      const add = (key: keyof TokenCount) => entry[key] + Math.max(0, count[key] - (less?.[key] ?? 0));
+      const next = { input: add("input"), cachedInput: add("cachedInput"), cacheWrite: add("cacheWrite"), output: add("output") };
+      if (next.input + next.cachedInput + next.cacheWrite + next.output === 0 && !total.models[model]) continue;
+      total.models[model] = next;
     }
   }
   return total;
+}
+
+/** The tokens an account has counted so far in the hour `at` falls in, by model (a reading's `base`). */
+export function hourTokens(file: ApiUsageFile, accountId: string, at: number): Record<string, TokenCount> {
+  return structuredClone(file.hours?.[accountId]?.[usageHour(at)] ?? {});
 }
 
 /** A thread or session not counted for this long is forgotten (a Codex thread's next turn counts from what it had then). */

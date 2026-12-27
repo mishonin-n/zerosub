@@ -34,6 +34,7 @@ describe("parsePrepaidCredits", () => {
     expect(parsePrepaidCredits(PREPAID, "2026-12-27T08:40:00.000Z")).toEqual({
       readAt: "2026-12-27T08:40:00.000Z",
       remainingUsd: 111.35,
+      balanceUsd: 111.36,
       grantUsd: 200,
       grantedAt: "2026-12-25T15:43:10.094Z",
       expiresAt: "2027-01-25T14:19:13.000Z",
@@ -41,10 +42,26 @@ describe("parsePrepaidCredits", () => {
     });
   });
 
-  it("has nothing without a subscription credit", () => {
-    expect(parsePrepaidCredits({ promo_tranches: [] }, "x")).toBeNull();
-    expect(parsePrepaidCredits({ promo_tranches: [PREPAID.promo_tranches[1]] }, "x")).toBeNull();
+  it("reads an organization without a subscription credit as nothing left, not as a failed read", () => {
+    // mishonin.t's organization on 2026-12-27: no credit linked to it.
+    expect(parsePrepaidCredits({ amount: 0, currency: "USD", tranches: [], promo_tranches: [] }, "2026-12-27T08:58:00.000Z")).toEqual({
+      readAt: "2026-12-27T08:58:00.000Z", remainingUsd: 0, balanceUsd: 0, grantUsd: null, grantedAt: null, expiresAt: null, name: null,
+    });
+    // Only another program's credit: the subscription's is 0, the whole balance is what the Console says.
+    expect(parsePrepaidCredits({ amount: 1, promo_tranches: [PREPAID.promo_tranches[1]] }, "x")).toMatchObject({ remainingUsd: 0, balanceUsd: 0.01, grantUsd: null });
+  });
+
+  it("leaves out of what is left a credit that expired, but still names it as the last one", () => {
+    const expired = { ...PREPAID, amount: 0, promo_tranches: [{ ...PREPAID.promo_tranches[0], remaining: minor(500) }] };
+    expect(parsePrepaidCredits(expired, "2027-01-26T00:00:00.000Z")).toMatchObject({
+      remainingUsd: 0, balanceUsd: 0, grantUsd: 200, expiresAt: "2027-01-25T14:19:13.000Z",
+    });
+  });
+
+  it("has no reading for an answer that isn't the Console's", () => {
     expect(parsePrepaidCredits(null, "x")).toBeNull();
+    expect(parsePrepaidCredits({}, "x")).toBeNull();
+    expect(parsePrepaidCredits({ promo_tranches: "no" }, "x")).toBeNull();
   });
 });
 
@@ -88,6 +105,18 @@ function fakeChrome(status: number, body: unknown = PREPAID) {
 }
 
 describe("readConsoleCredit", () => {
+  it("returns a reading of nothing left for an organization with no credit, rather than failing", async () => {
+    const chrome = fakeChrome(200, { amount: 0, currency: "USD", tranches: [], promo_tranches: [] });
+    const reading = await readConsoleCredit({ cdp: "http://127.0.0.1:9222", org: ORG }, chrome.deps);
+    expect(reading).toMatchObject({ remainingUsd: 0, balanceUsd: 0, grantUsd: null, expiresAt: null });
+    expect(chrome.closed()).toBe(true);
+  });
+
+  it("fails on an answer it doesn't know", async () => {
+    const chrome = fakeChrome(200, { something: "else" });
+    await expect(readConsoleCredit({ cdp: "http://127.0.0.1:9222", org: ORG }, chrome.deps)).rejects.toThrow("shape");
+  });
+
   it("reads the endpoint from a background tab on the Console's origin, then closes the tab", async () => {
     const chrome = fakeChrome(200);
     const reading = await readConsoleCredit({ cdp: "http://127.0.0.1:9222", org: ORG }, chrome.deps);

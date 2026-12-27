@@ -14,18 +14,23 @@ export function apiSpendLines(account: Pick<AccountView, "apiSpend">): string[] 
   if (!spend) return [];
   const lines: string[] = [];
   const credit = spend.credit;
-  if (credit && credit.remainingUsd !== null) {
+  if (credit?.source === "expected") {
+    lines.push(`Credit expired ${minute(credit.since)}; the next one isn't confirmed yet (nothing counted as left)`);
+  } else if (credit?.state === "empty") {
+    const read = credit.readAt ? ` at ${minute(credit.readAt)}` : "";
+    lines.push(`No credit left: the Console showed ${usd(credit.usd)}${read} · set aside until it shows more`);
+  } else if (credit && credit.remainingUsd !== null) {
     const spent = usd(credit.spentUsd ?? 0);
     const from =
       credit.source === "console" ? `Console showed ${usd(credit.usd)} at ${minute(credit.since)}, ≈${spent} spent since`
-      : credit.source === "renewed" ? `new ${usd(credit.usd)} credit from ${minute(credit.since)}, ≈${spent} spent since`
       : `${usd(credit.usd)} at ${minute(credit.since)}, ≈${spent} spent since`;
     const ceiling = credit.ceilingUsd !== null ? ` · ceiling ${usd(credit.ceilingUsd)}` : "";
     lines.push(`Credit left ≈${usd(credit.remainingUsd)} (${from})${ceiling}`);
   }
-  if (credit && (credit.nextGrantAt || credit.expiresAt)) {
+  // An expected credit's line above already says when it was due.
+  if (credit && credit.source !== "expected" && (credit.nextGrantAt || credit.expiresAt)) {
     const granted = credit.grantUsd !== null && credit.grantedAt ? `${usd(credit.grantUsd)} came ${day(credit.grantedAt)}` : null;
-    const next = credit.nextGrantAt ? `next credit ${day(credit.nextGrantAt)}` : null;
+    const next = credit.nextGrantAt ? `next credit expected ${day(credit.nextGrantAt)}` : null;
     const expires = credit.expiresAt && credit.expiresAt !== credit.nextGrantAt ? `this one expires ${day(credit.expiresAt)}` : null;
     const renews = credit.expiresAt && credit.expiresAt === credit.nextGrantAt ? " (this one expires then)" : "";
     lines.push([granted, next ? next + renews : null, expires].filter(Boolean).join(" · "));

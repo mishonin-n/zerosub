@@ -378,8 +378,10 @@ export const ApiSpendSchema = z.object({
       spentUsd: z.number().nullable(),
       remainingUsd: z.number().nullable(),
       ceilingUsd: z.number().nullable().default(null),
-      /** Where `usd` comes from: the Console's Billing page, written by hand, or renewed at the last credit's expiry. */
-      source: z.enum(["console", "written", "renewed"]).default("written"),
+      /** Where `usd` comes from: the Console's Billing page, written by hand, or expected (the last one expired, the next not shown yet). */
+      source: z.enum(["console", "written", "expected"]).default("written"),
+      /** available: a balance; empty: the Console confirmed none is left; unknown: nothing confirms either. */
+      state: z.enum(["available", "empty", "unknown"]).default("available"),
       grantUsd: z.number().nullable().default(null),
       grantedAt: z.string().nullable().default(null),
       /** When the next credit comes, and when this one expires. */

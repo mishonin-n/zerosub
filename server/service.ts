@@ -62,7 +62,7 @@ import {
 import { normalizeAntigravityGatewayUrl } from "./antigravity";
 import { FamilyResolver, claudeCliFolderEnv, claudeMainDirs, claudeMainEnvs, claudeMainsSupported, claudeMainOf, setAccountHomes, setClaudeMains } from "./families";
 import { sameAccountIdentity, withoutWorkspace } from "./account-identity";
-import { ApiUsageStore, currentMonth, type ApiUsageFile } from "./api-usage";
+import { ApiUsageStore, currentMonth, hourTokens, type ApiUsageFile } from "./api-usage";
 import {
   azureIdentity,
   azureSummary,
@@ -107,7 +107,7 @@ import { maskProxy, normalizeProxy } from "./proxy";
 import { Reopener, hostCanReload } from "./reopen";
 import { SwitchGuard } from "./switch-guard";
 import { loadReadings, mergeUsage, pastReset, saveReadings, showLimit } from "./usage";
-import { accountSpend, ceilingReached, creditOf, readCredits, spendFile, writeSpendFile } from "./api-credits";
+import { accountSpend, creditLimitAction, creditOf, readCredits, spendFile, writeSpendFile } from "./api-credits";
 import { readConsoleCredit, readConsoleStates, writeConsoleStates } from "./console-credits";
 import { canStandIn, chooseAccount, fiveHourWindow, headroomScore, isLastResort, isLimited, isPaidStandIn, keyOnAnthropicApi, isLimitedFor, isUsable, keepsPastLimit, mostAvailable, paceScore, paceView, PENDING_MS, quotaCeilingHit, scopeCoversModel, weeklyRoomScore, weeklyWindow, withBankedReset, type Pacing, type RouteDecision, type RouteInput } from "./routing";
 import {
@@ -146,6 +146,8 @@ const UPKEEP_MS = 30_000;
 /** Fork (PLG-81): how often an API key's credit is read from the Claude Console, and again after a failed read. */
 const CONSOLE_READ_MS = 60 * 60_000;
 const CONSOLE_RETRY_MS = 15 * 60_000;
+/** Fork (PLG-81): a key the Console shows empty stays aside this much past the next hourly reading, so it doesn't slip back in between. */
+const CONSOLE_SLACK_MS = 10 * 60_000;
 const IDENTITY_MS = 30 * 60_000;
 /**
  * How long to wait before reading a sign-in again when a signed-in account reads as signed out. Every
@@ -6012,18 +6014,6 @@ export class Service {
   }
 
   /**
-   * Counts the tokens an agent's turn on a Bedrock account used, from its Claude Code session file
-   * (shared by every Claude home): the assistant messages written since the turn started, each counted
-   * once, since a Claude conversation can move between accounts and its earlier messages may have run
-   * elsewhere. Claude Code writes the file as the turn goes, so this waits a moment after the turn
-   * ends. A turn whose file can't be found is noted as uncounted, so the card says its totals are short.
-   */
-  /**
-   * Fork (PLG-81): rewrites `api-spend.json` for the Claude accounts on an Anthropic API key, and sets
-   * `accountId` aside as at a budget limit once it has spent the ceiling written for its credit (see
-   * api-credits.ts). Only for such accounts; Bedrock's spend stays on its card.
-   */
-  /**
    * Fork (PLG-81): reads, through the browser named in api-credits.json, what the Console shows of each
    * Anthropic API key's credit (console-credits.ts) — hourly, or 15 minutes after a read that failed —
    * then rewrites api-spend.json. One read at a time: each opens and closes a background tab.
@@ -6046,13 +6036,22 @@ export class Service {
         const last = states.get(account.id);
         const wait = last?.error ? CONSOLE_RETRY_MS : CONSOLE_READ_MS;
         const attempted = Math.max(this.consoleAttemptAt.get(account.id) ?? 0, last ? Date.parse(last.attemptedAt) || 0 : 0);
-        if (now - attempted < wait) continue;
+        // A credit that expired since the last attempt is read again at once, to confirm the next one.
+        const expiry = last?.reading?.expiresAt ? Date.parse(last.reading.expiresAt) : NaN;
+        const expiredSince = Number.isFinite(expiry) && expiry <= now && attempted < expiry;
+        if (now - attempted < wait && !expiredSince) continue;
         this.consoleAttemptAt.set(account.id, now);
         const attemptedAt = new Date().toISOString();
         try {
-          const reading = await readConsoleCredit(source);
+          const read = await readConsoleCredit(source);
+          // The tokens already counted this hour are in the balance just read (see tokensSince).
+          const reading = { ...read, hourTokens: hourTokens(await this.apiUsage.read(), account.id, Date.parse(read.readAt)) };
           states.set(account.id, { reading, error: null, attemptedAt });
-          console.log(`[ZeroSub] ${account.label}: the Console shows $${reading.remainingUsd} of ${reading.name}, expiring ${reading.expiresAt}`);
+          console.log(
+            reading.grantUsd === null
+              ? `[ZeroSub] ${account.label}: the Console shows no subscription credit, balance $${reading.balanceUsd ?? reading.remainingUsd}`
+              : `[ZeroSub] ${account.label}: the Console shows $${reading.remainingUsd} of ${reading.name}, expiring ${reading.expiresAt}`,
+          );
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error);
           states.set(account.id, { reading: last?.reading ?? null, error: reason, attemptedAt });
@@ -6068,6 +6067,12 @@ export class Service {
     }
   }
 
+  /**
+   * Fork (PLG-81): rewrites `api-spend.json` for the Claude accounts on an Anthropic API key, and sets
+   * `accountId` aside as at a budget limit while the Console confirms its credit is
+   * empty or once it has spent the ceiling written for it, and lifts a credit limit when the Console
+   * shows a balance again (see api-credits.ts). Only for such accounts; Bedrock's spend stays on its card.
+   */
   private async noteApiSpend(accountId: string): Promise<void> {
     const state = await this.store.read();
     const keys = state.accounts.filter((account) => account.family === "claude" && account.auth === "api" && keyOnAnthropicApi(account));
@@ -6076,13 +6081,31 @@ export class Service {
     const [usage, credits, consoles] = await Promise.all([this.apiUsage.read(), readCredits(), readConsoleStates()]);
     await writeSpendFile(spendFile(keys, usage, credits, now, consoles)).catch((error: unknown) => log("could not write api-spend.json", error));
     const account = keys.find((key) => key.id === accountId);
-    if (!account || isLimited(account, now)) return;
+    if (!account) return;
     const { credit } = accountSpend(account, usage, credits, now, consoles);
-    if (!ceilingReached(credit)) return;
-    console.log(`[ZeroSub] ${account.label} has spent its ceiling of $${credit?.ceilingUsd} since ${credit?.since} (estimate), so it's set aside`);
-    await this.markLimited(accountId, new Date(now + BUDGET_LIMIT_MS).toISOString(), "budget", "turn");
+    if (!credit) return;
+    const action = creditLimitAction(credit, account, now, { readMs: CONSOLE_READ_MS + CONSOLE_SLACK_MS, retryMs: CONSOLE_RETRY_MS, ceilingMs: BUDGET_LIMIT_MS });
+    if (action?.kind === "set-aside") {
+      console.log(`[ZeroSub] ${account.label}: ${action.why}, so it's set aside until ${action.until}`);
+      await this.markLimited(accountId, action.until, "budget", action.source);
+    } else if (action?.kind === "lift") {
+      console.log(`[ZeroSub] ${account.label}: ${action.why}, so its credit limit is lifted`);
+      await this.store.update((draft) => {
+        const target = findAccount(draft, accountId);
+        if (!target) return;
+        target.limitedUntil = null;
+        target.limitKind = null;
+      });
+    }
   }
 
+  /**
+   * Counts the tokens an agent's turn on a Bedrock account used, from its Claude Code session file
+   * (shared by every Claude home): the assistant messages written since the turn started, each counted
+   * once, since a Claude conversation can move between accounts and its earlier messages may have run
+   * elsewhere. Claude Code writes the file as the turn goes, so this waits a moment after the turn
+   * ends. A turn whose file can't be found is noted as uncounted, so the card says its totals are short.
+   */
   private async countBedrockTurn(paseo: PaseoApi, agentId: string, accountId: string, startedAt: number): Promise<void> {
     await delay(1_500);
     if (this.stopped) return;

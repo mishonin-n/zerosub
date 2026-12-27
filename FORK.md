@@ -20,16 +20,24 @@ pull request there only on the owner's decision.
 - `server/api-credits.ts`: per key account in `$PASEO_HOME/zerosub/api-credits.json`, either
   `{ "console": { "cdp": "http://127.0.0.1:9222", "org": "<Console organization id>" } }` or a credit
   written by hand (`usd` at `since`, optional `grantUsd`, `expiresAt`, `nextGrantAt`, `ceilingUsd`).
-  What is left = that balance minus the spend estimated since. A subscription's credit expires at the
-  end of its billing cycle and the next comes then, so the next credit's date is the expiry, and once it
-  passes the credit starts again at the grant amount on its own. Writes
+  What is left = that balance minus the spend estimated since (the tokens of the reading's own hour,
+  counted before it, are kept with the reading and not taken off again). A subscription's credit
+  expires at the end of its billing cycle and the next is expected then — only expected: past the
+  expiry nothing counts as left (`source: expected`, `state: unknown`) until the Console shows the new
+  one (it's read again right after the expiry). `state`: `available`, `empty` (the Console confirmed,
+  within 3 h, that nothing is left — no credit linked, or spent) or `unknown`; an estimate alone never
+  makes a key empty. Writes
   `$PASEO_HOME/zerosub/api-spend.json` — month spend and credit per key account, after every counted
   turn and Console reading, read by the Tasks relay's quota snapshot.
 - `shared/api-spend-lines.ts`, `client/accounts-surface.tsx`, `shared/model.ts` (`apiSpend`): the key
   account's card shows what is left, when the next credit comes and this month's spend.
 - `server/service.ts`: a turn on a Claude account whose key goes to Anthropic's own API is counted as a
   Bedrock turn is (`countBedrockTurn`), then `noteApiSpend` writes `api-spend.json` and, with a
-  `ceilingUsd` reached, sets the account aside as at a budget limit for `BUDGET_LIMIT_MS`.
+  `ceilingUsd` reached, sets the account aside as at a budget limit for `BUDGET_LIMIT_MS`. A key
+  the Console reads as `empty` is set aside the same way (`limitSource: reading`) until just past
+  the next hourly reading or the next credit, so new agents go to another key, Codex or GLM before any
+  runs into "Credit balance is too low"; a later reading with a balance lifts a credit limit
+  (`creditLimitAction` in api-credits.ts).
 - `server/limits.ts`: "Credit balance is too low" (Claude Code's own notice, and the API's 400 it
   passes through) is a budget limit, so the account is marked and work moves on.
 - Tests: `server/api-credits.test.ts`, `server/console-credits.test.ts`; upstream test files are untouched.

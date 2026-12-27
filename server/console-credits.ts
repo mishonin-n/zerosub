@@ -30,13 +30,27 @@ export type ConsoleSource = z.infer<typeof ConsoleSourceSchema>;
 export interface ConsoleReading {
   /** When the Console was read. */
   readAt: string;
-  /** What is left of the subscription credits, USD. */
+  /** What is left of the subscription credits that hadn't expired at `readAt`, USD (0: none, or spent). */
   remainingUsd: number;
-  /** The newest subscription credit: its amount, when it came, and when it expires (as the Console shows it). */
-  grantUsd: number;
-  grantedAt: string;
-  expiresAt: string;
-  name: string;
+  /**
+   * The organization's whole prepaid balance at `readAt` (every credit the API draws on, the
+   * subscription's and any other), USD; null when the answer didn't say. 0 means the API refuses the key.
+   */
+  balanceUsd?: number | null;
+  /**
+   * The newest subscription credit, expired or not: its amount, when it came, and when it expires (as
+   * the Console shows it). Null when the organization has never had one (the subscription's credit isn't
+   * linked to it).
+   */
+  grantUsd: number | null;
+  grantedAt: string | null;
+  expiresAt: string | null;
+  name: string | null;
+  /**
+   * The account's tokens already counted in the hour `readAt` falls in, at `readAt` (by model): the
+   * balance read covers them, so the spend since the reading leaves them out (see `tokensSince`).
+   */
+  hourTokens?: Record<string, { input: number; cachedInput: number; cacheWrite: number; output: number }>;
 }
 
 export interface ConsoleState {
@@ -57,7 +71,12 @@ const TrancheSchema = z.object({
   remaining: z.object({ credits: MinorSchema.nullable().optional(), money: MinorSchema.nullable().optional() }).passthrough(),
   granted: z.object({ credits: MinorSchema.nullable().optional(), money: MinorSchema.nullable().optional() }).passthrough(),
 }).passthrough();
-const PrepaidSchema = z.object({ promo_tranches: z.array(z.unknown()).nullable().optional() }).passthrough();
+const PrepaidSchema = z.object({
+  /** The whole balance in the currency's minor units (cents), as the Console's header shows it. */
+  amount: z.number().nullable().optional(),
+  currency: z.string().nullable().optional(),
+  promo_tranches: z.array(z.unknown()).nullable().optional(),
+}).passthrough();
 
 const SUBSCRIPTION_PROGRAM = "subscription_api_credit";
 const usdOf = (value: { credits?: z.infer<typeof MinorSchema> | null; money?: z.infer<typeof MinorSchema> | null }) => {
@@ -66,26 +85,43 @@ const usdOf = (value: { credits?: z.infer<typeof MinorSchema> | null; money?: z.
 };
 const dateOk = (value: string | null | undefined): value is string => typeof value === "string" && Number.isFinite(Date.parse(value));
 
-/** The subscription credit in a `prepaid/credits` answer; null when it has none. */
+/**
+ * The subscription credit in a `prepaid/credits` answer. An answer without one is a reading too — the
+ * Console confirms there's nothing (0 left, no grant), which is not the same as a failed read. Null
+ * only when the answer isn't the Console's shape at all.
+ */
 export function parsePrepaidCredits(body: unknown, readAt: string): ConsoleReading | null {
   const prepaid = PrepaidSchema.safeParse(body);
   if (!prepaid.success) return null;
-  const tranches = (prepaid.data.promo_tranches ?? [])
+  if (prepaid.data.amount == null && prepaid.data.promo_tranches == null) return null;
+  const at = Date.parse(readAt);
+  const parsedTranches = (prepaid.data.promo_tranches ?? [])
     .map((entry) => TrancheSchema.safeParse(entry))
-    .flatMap((parsed) => (parsed.success ? [parsed.data] : []))
-    .filter((tranche) => tranche.program_id === SUBSCRIPTION_PROGRAM && dateOk(tranche.granted_at));
-  if (tranches.length === 0) return null;
-  const newest = tranches.reduce((a, b) => (Date.parse(b.granted_at) > Date.parse(a.granted_at) ? b : a));
-  const expiresAt = dateOk(newest.shown_expires_at) ? newest.shown_expires_at : dateOk(newest.expires_at) ? newest.expires_at : null;
-  if (!expiresAt) return null;
+    .flatMap((parsed) => (parsed.success ? [parsed.data] : []));
+  const expiryOf = (tranche: z.infer<typeof TrancheSchema>) =>
+    dateOk(tranche.shown_expires_at) ? tranche.shown_expires_at : dateOk(tranche.expires_at) ? tranche.expires_at : null;
+  // A credit counts toward what is left until it expires; Console answers may still list spent or expired ones.
+  const current = (tranche: z.infer<typeof TrancheSchema>) => {
+    const expiry = expiryOf(tranche);
+    return !Number.isFinite(at) || expiry === null || Date.parse(expiry) > at;
+  };
+  const subscription = parsedTranches.filter((tranche) => tranche.program_id === SUBSCRIPTION_PROGRAM && dateOk(tranche.granted_at));
+  const newest = subscription.length > 0
+    ? subscription.reduce((a, b) => (Date.parse(b.granted_at) > Date.parse(a.granted_at) ? b : a))
+    : null;
+  const expiresAt = newest ? expiryOf(newest) : null;
   const cents = (usd: number) => Math.round(usd * 100) / 100;
+  const usd = prepaid.data.currency == null || prepaid.data.currency.toUpperCase() === "USD";
+  // `amount` is in cents, as `remaining_amount_minor_units` beside it; another currency isn't read.
+  const balanceUsd = typeof prepaid.data.amount === "number" && usd ? cents(prepaid.data.amount / 100) : null;
   return {
     readAt,
-    remainingUsd: cents(tranches.reduce((sum, tranche) => sum + usdOf(tranche.remaining), 0)),
-    grantUsd: cents(usdOf(newest.granted)),
-    grantedAt: new Date(newest.granted_at).toISOString(),
-    expiresAt: new Date(expiresAt).toISOString(),
-    name: newest.name ?? "API credit",
+    remainingUsd: cents(subscription.filter(current).reduce((sum, tranche) => sum + usdOf(tranche.remaining), 0)),
+    balanceUsd,
+    grantUsd: newest ? cents(usdOf(newest.granted)) : null,
+    grantedAt: newest ? new Date(newest.granted_at).toISOString() : null,
+    expiresAt: expiresAt ? new Date(expiresAt).toISOString() : null,
+    name: newest ? (newest.name ?? "API credit") : null,
   };
 }
 
@@ -162,7 +198,8 @@ function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<
 
 /**
  * Reads the organization's credit through the browser at `source.cdp`. Throws with a short reason the
- * card can show: Chrome not reachable, not signed in to the Console, no subscription credit.
+ * card can show: Chrome not reachable, not signed in to the Console, an answer it doesn't know. An
+ * organization without a credit reads as 0 left and no grant.
  */
 export async function readConsoleCredit(source: ConsoleSource, deps: CdpDeps = defaultDeps()): Promise<ConsoleReading> {
   const version = await deps.fetch(`${source.cdp.replace(/\/$/, "")}/json/version`, { signal: AbortSignal.timeout(10_000) })
@@ -196,7 +233,8 @@ export async function readConsoleCredit(source: ConsoleSource, deps: CdpDeps = d
       if (answer.status === 401 || answer.status === 403) throw new Error("not signed in to the Claude Console in that Chrome");
       if (answer.status !== 200) throw new Error(`the Console answered HTTP ${answer.status}`);
       const reading = parsePrepaidCredits(JSON.parse(answer.body), new Date().toISOString());
-      if (!reading) throw new Error("the Console shows no subscription API credit for this organization");
+      // No subscription credit is an answer (a reading of 0), not a failure; only a shape we don't know is.
+      if (!reading) throw new Error("the Console answered in a shape ZeroSub doesn't know");
       return reading;
     })(), deps.timeoutMs, "reading the Console");
   } finally {
@@ -209,13 +247,16 @@ export function consolePath(): string {
   return join(dataDir(), "api-credits-console.json");
 }
 
+const CountSchema = z.object({ input: z.number(), cachedInput: z.number(), cacheWrite: z.number(), output: z.number() });
 const ReadingSchema = z.object({
   readAt: z.string(),
   remainingUsd: z.number(),
-  grantUsd: z.number(),
-  grantedAt: z.string(),
-  expiresAt: z.string(),
-  name: z.string(),
+  balanceUsd: z.number().nullable().optional(),
+  grantUsd: z.number().nullable(),
+  grantedAt: z.string().nullable(),
+  expiresAt: z.string().nullable(),
+  name: z.string().nullable(),
+  hourTokens: z.record(z.string(), CountSchema).optional(),
 });
 const StateSchema = z.object({ reading: ReadingSchema.nullable(), error: z.string().nullable(), attemptedAt: z.string() });
 
