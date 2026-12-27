@@ -26,6 +26,12 @@ const CLAUDE_LIMITS: ReadonlyArray<{ pattern: RegExp; kind: LimitKind }> = [
   },
   { pattern: new RegExp(`^You${APOSTROPHE}re out of (?:usage credits|extra usage)${END}`, "i"), kind: "budget" },
   { pattern: /^Your org is out of usage\s*·/i, kind: "budget" },
+  // Fork (PLG-81): an Anthropic API key whose prepaid credit ran out. Claude Code shows it on its own
+  // ("Credit balance is too low"), or passes the API's 400 through ("API Error: 400 {…"Your credit
+  // balance is too low to access the Anthropic API…"}"). Only at the start of the notice or inside the
+  // API's error body, so a reply that merely quotes it isn't taken for a limit.
+  { pattern: new RegExp(`^Credit balance is too low${END}`, "i"), kind: "budget" },
+  { pattern: /^400\s*\{.*"message"\s*:\s*"Your credit balance is too low to access the Anthropic API/i, kind: "budget" },
   { pattern: new RegExp(`^Your seat type doesn${APOSTROPHE}t include (?:usage credits|extra usage|usage)\\b`, "i"), kind: "budget" },
   { pattern: /^Your usage allocation has been disabled by your admin/i, kind: "budget" },
   { pattern: new RegExp(`^Your group${APOSTROPHE}s usage limit is set to \\$0`, "i"), kind: "budget" },

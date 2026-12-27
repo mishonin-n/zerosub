@@ -15,12 +15,60 @@ import { dataDir } from "./paths";
 const ThreadMarkSchema = TokenCountSchema.extend({ at: z.string() });
 /** The messages of one Claude Code session already counted (see `countMessages`). */
 const MessageMarkSchema = z.object({ ids: z.array(z.string()).default([]), at: z.string() });
+/** One account's tokens by UTC hour and model (see `ApiUsageFile.hours`). */
+const HoursSchema = z.record(z.string(), z.record(z.string(), TokenCountSchema));
 
 export interface ApiUsageFile {
   accounts: Record<string, ApiMonth>;
   threads: Record<string, TokenCount & { at: string }>;
   /** By Claude Code session id. Missing in files written before Bedrock accounts. */
   messages?: Record<string, { ids: string[]; at: string }>;
+  /**
+   * Fork (PLG-81): the same tokens by account and UTC hour (`YYYY-MM-DDTHH`), so what an account spent
+   * since a given time (a credit's grant, a balance read in the Console) can be told across months.
+   * Kept as long as the marks. Missing in files written before.
+   */
+  hours?: Record<string, Record<string, Record<string, TokenCount>>>;
+}
+
+/** The UTC hour a count is kept under in `ApiUsageFile.hours`. */
+export function usageHour(at: number): string {
+  return new Date(at).toISOString().slice(0, 13);
+}
+
+function addHour(file: ApiUsageFile, accountId: string, model: string, delta: TokenCount, now: number): void {
+  file.hours ??= {};
+  const hours = (file.hours[accountId] ??= {});
+  const models = (hours[usageHour(now)] ??= {});
+  const entry = models[model] ?? EMPTY_COUNT;
+  models[model] = {
+    input: entry.input + delta.input,
+    cachedInput: entry.cachedInput + delta.cachedInput,
+    cacheWrite: entry.cacheWrite + delta.cacheWrite,
+    output: entry.output + delta.output,
+  };
+}
+
+/**
+ * An account's tokens by model counted from the hour `since` falls in (so up to an hour more than
+ * since `since` itself), as an `ApiMonth` for `estimateApiCost`.
+ */
+export function tokensSince(file: ApiUsageFile, accountId: string, since: number): ApiMonth {
+  const from = usageHour(since);
+  const total: ApiMonth = { month: usageHour(since), models: {}, uncounted: 0, updatedAt: null };
+  for (const [hour, models] of Object.entries(file.hours?.[accountId] ?? {})) {
+    if (hour < from) continue;
+    for (const [model, count] of Object.entries(models)) {
+      const entry = total.models[model] ?? EMPTY_COUNT;
+      total.models[model] = {
+        input: entry.input + count.input,
+        cachedInput: entry.cachedInput + count.cachedInput,
+        cacheWrite: entry.cacheWrite + count.cacheWrite,
+        output: entry.output + count.output,
+      };
+    }
+  }
+  return total;
 }
 
 /** A thread or session not counted for this long is forgotten (a Codex thread's next turn counts from what it had then). */
@@ -96,7 +144,7 @@ export class ApiUsageStore {
   async read(): Promise<ApiUsageFile> {
     if (this.cached) return this.cached;
     const raw = (await readJson(this.path).catch(() => undefined)) as Partial<ApiUsageFile> | undefined;
-    const file: ApiUsageFile = { accounts: {}, threads: {}, messages: {} };
+    const file: ApiUsageFile = { accounts: {}, threads: {}, messages: {}, hours: {} };
     for (const [id, value] of Object.entries(raw?.accounts ?? {})) {
       const parsed = ApiMonthSchema.safeParse(value);
       if (parsed.success) file.accounts[id] = parsed.data;
@@ -108,6 +156,10 @@ export class ApiUsageStore {
     for (const [id, value] of Object.entries(raw?.messages ?? {})) {
       const parsed = MessageMarkSchema.safeParse(value);
       if (parsed.success) file.messages![id] = parsed.data;
+    }
+    for (const [id, hours] of Object.entries(raw?.hours ?? {})) {
+      const parsed = HoursSchema.safeParse(hours);
+      if (parsed.success) file.hours![id] = parsed.data;
     }
     this.cached ??= file;
     return this.cached;
@@ -121,6 +173,8 @@ export class ApiUsageStore {
       const now = Date.now();
       for (const [id, mark] of Object.entries(draft.threads)) if (now - Date.parse(mark.at) > MARK_KEEP_MS) delete draft.threads[id];
       for (const [id, mark] of Object.entries(draft.messages)) if (now - Date.parse(mark.at) > MARK_KEEP_MS) delete draft.messages[id];
+      const oldest = usageHour(now - MARK_KEEP_MS);
+      for (const hours of Object.values(draft.hours ?? {})) for (const hour of Object.keys(hours)) if (hour < oldest) delete hours[hour];
       await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
       await writeJsonAtomic(this.path, draft, { durable: false });
       this.cached = draft;
@@ -163,6 +217,7 @@ export class ApiUsageStore {
         seen.add(message.id);
         mark.ids.push(message.id);
         draft.accounts[accountId] = addApiTokens(draft.accounts[accountId], message.model, message.count, now);
+        addHour(draft, accountId, message.model, message.count, now);
         added += 1;
       }
       mark.ids = mark.ids.slice(-MESSAGE_IDS_KEPT);
@@ -182,6 +237,7 @@ export class ApiUsageStore {
     if (!(await this.read()).accounts[accountId]) return;
     await this.update((draft) => {
       delete draft.accounts[accountId];
+      delete draft.hours?.[accountId];
     });
   }
 }

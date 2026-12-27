@@ -107,7 +107,8 @@ import { maskProxy, normalizeProxy } from "./proxy";
 import { Reopener, hostCanReload } from "./reopen";
 import { SwitchGuard } from "./switch-guard";
 import { loadReadings, mergeUsage, pastReset, saveReadings, showLimit } from "./usage";
-import { canStandIn, chooseAccount, fiveHourWindow, headroomScore, isLastResort, isLimited, isPaidStandIn, isLimitedFor, isUsable, keepsPastLimit, mostAvailable, paceScore, paceView, PENDING_MS, quotaCeilingHit, scopeCoversModel, weeklyRoomScore, weeklyWindow, withBankedReset, type Pacing, type RouteDecision, type RouteInput } from "./routing";
+import { accountSpend, ceilingReached, readCredits, spendFile, writeSpendFile } from "./api-credits";
+import { canStandIn, chooseAccount, fiveHourWindow, headroomScore, isLastResort, isLimited, isPaidStandIn, keyOnAnthropicApi, isLimitedFor, isUsable, keepsPastLimit, mostAvailable, paceScore, paceView, PENDING_MS, quotaCeilingHit, scopeCoversModel, weeklyRoomScore, weeklyWindow, withBankedReset, type Pacing, type RouteDecision, type RouteInput } from "./routing";
 import {
   ALL_SOURCES,
   MAIN_ACCOUNT_ID,
@@ -1962,8 +1963,10 @@ export class Service {
     const ranAccount = findAccount(ranOn, accountId);
     const azure = ranAccount !== undefined && isAzureAccount(ranAccount);
     const bedrock = ranAccount !== undefined && isBedrockAccount(ranAccount);
+    // Fork (PLG-81): a Claude account on an Anthropic API key is counted as Bedrock is, for its spend and credit (see api-credits.ts).
+    const anthropicKey = ranAccount !== undefined && ranAccount.family === "claude" && ranAccount.auth === "api" && keyOnAnthropicApi(ranAccount);
     if (azure && accountId) void this.countAzureTurn(context.paseo, agentId, accountId).catch((error: unknown) => log(`could not count the tokens of ${agentId}'s turn`, error));
-    if (bedrock && accountId) {
+    if ((bedrock || anthropicKey) && accountId) {
       const startedAt = this.turnStartedAt.get(agentId) ?? endedAt - 60 * 60_000;
       void this.countBedrockTurn(context.paseo, agentId, accountId, startedAt).catch((error: unknown) => log(`could not count the tokens of ${agentId}'s turn`, error));
     }
@@ -6003,6 +6006,26 @@ export class Service {
    * elsewhere. Claude Code writes the file as the turn goes, so this waits a moment after the turn
    * ends. A turn whose file can't be found is noted as uncounted, so the card says its totals are short.
    */
+  /**
+   * Fork (PLG-81): rewrites `api-spend.json` for the Claude accounts on an Anthropic API key, and sets
+   * `accountId` aside as at a budget limit once it has spent the ceiling written for its credit (see
+   * api-credits.ts). Only for such accounts; Bedrock's spend stays on its card.
+   */
+  private async noteApiSpend(accountId: string): Promise<void> {
+    const state = await this.store.read();
+    const keys = state.accounts.filter((account) => account.family === "claude" && account.auth === "api" && keyOnAnthropicApi(account));
+    if (keys.length === 0) return;
+    const now = Date.now();
+    const [usage, credits] = await Promise.all([this.apiUsage.read(), readCredits()]);
+    await writeSpendFile(spendFile(keys, usage, credits, now)).catch((error: unknown) => log("could not write api-spend.json", error));
+    const account = keys.find((key) => key.id === accountId);
+    if (!account || isLimited(account, now)) return;
+    const { credit } = accountSpend(account, usage, credits, now);
+    if (!ceilingReached(credit)) return;
+    console.log(`[ZeroSub] ${account.label} has spent its ceiling of $${credit?.ceilingUsd} since ${credit?.since} (estimate), so it's set aside`);
+    await this.markLimited(accountId, new Date(now + BUDGET_LIMIT_MS).toISOString(), "budget", "turn");
+  }
+
   private async countBedrockTurn(paseo: PaseoApi, agentId: string, accountId: string, startedAt: number): Promise<void> {
     await delay(1_500);
     if (this.stopped) return;
@@ -6015,9 +6038,11 @@ export class Service {
       if (!path) continue;
       // A little slack for the clocks of the hook and of Claude Code's own timestamps.
       await this.apiUsage.countMessages(accountId, sessionId, parseClaudeSession(await readFile(path, "utf8"), startedAt - 5_000));
+      await this.noteApiSpend(accountId);
       return;
     }
     await this.apiUsage.noteUncounted(accountId);
+    await this.noteApiSpend(accountId);
     console.log(`[ZeroSub] couldn't find the Claude Code session file of ${agentId}, so its last turn's tokens aren't counted`);
   }
 
